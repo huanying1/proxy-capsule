@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "Receive native file drop events in the application window",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Proxy Capsule</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <h1>Proxy Capsule</h1>
+        <p>独立代理</p>
+      </div>
+      <button type="button" class="button quiet settings-open" id="open-settings" aria-haspopup="dialog">设置</button>
+    </header>
+
+    <section class="status-strip" id="connection-status" data-phase="idle" aria-labelledby="connection-label">
+      <div class="status-copy" role="status" aria-live="polite">
+        <div class="status-heading">
+          <span class="status-dot" aria-hidden="true"></span>
+          <strong id="connection-label">未连接</strong>
+        </div>
+        <p id="connection-detail">连接后打开专用浏览器。</p>
+      </div>
+      <div class="route-map" aria-label="代理流向">
+        <div class="route-track">
+          <div class="route-node route-browser">
+            <span class="route-icon browser-icon" aria-hidden="true"></span>
+            <strong>专用窗口</strong>
+          </div>
+          <span class="route-line" aria-hidden="true"></span>
+          <div class="route-proxy">
+            <strong>SOCKS5</strong>
+            <span id="route-endpoint">未分配端口</span>
+          </div>
+          <span class="route-line" aria-hidden="true"></span>
+          <div class="route-node route-config">
+            <span class="route-icon config-icon" aria-hidden="true"></span>
+            <div><strong>代理配置</strong><span id="route-profile">未选择配置</span></div>
+          </div>
+        </div>
+        <p class="route-scope">代理范围为专用浏览器。</p>
+      </div>
+    </section>
+
+    <div class="workspace">
+      <section class="connection" aria-labelledby="connection-heading">
+        <h2 id="connection-heading">VPN 连接</h2>
+        <div class="directory-block" id="profile-directory-block" hidden>
+          <span class="directory-label">配置目录</span>
+          <div class="directory-row">
+            <span class="folder-mark" aria-hidden="true"></span>
+            <p id="profile-directory" class="profile-directory"></p>
+            <button type="button" class="button quiet directory-edit" id="edit-profile-directory">更改</button>
+          </div>
+        </div>
+        <div id="drop-zone" class="drop-zone">
+          <span class="file-mark" aria-hidden="true"></span>
+          <div class="drop-caption">
+            <strong>拖入 VPN 配置</strong>
+            <span id="selected-profile" class="selected-profile">正在读取配置…</span>
+          </div>
+          <button type="button" class="button quiet" id="choose-profile">选文件</button>
+        </div>
+
+        <div class="profile-row">
+          <label class="field control-profile">
+            <span>选择配置</span>
+            <select id="profile-list" aria-describedby="selected-profile">
+              <option value="">自动使用最新配置</option>
+            </select>
+          </label>
+          <button type="button" class="button quiet refresh" id="refresh-profiles" title="重新读取 VPN 配置">刷新</button>
+        </div>
+        <form id="connection-form" novalidate>
+          <label class="field open-field">
+            <span>临时打开的网址 <small>可选</small></span>
+            <input id="temporary-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://" aria-describedby="connection-error">
+          </label>
+          <p class="notice" id="connection-error" role="alert" hidden></p>
+          <div class="connection-actions">
+            <button type="submit" class="button primary" id="connect">连接并打开</button>
+            <button type="button" class="button quiet" id="disconnect" disabled>断开</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="bookmarks" aria-labelledby="bookmarks-heading">
+        <div class="bookmark-heading">
+          <h2 id="bookmarks-heading">常用网页</h2>
+          <span id="bookmark-count" class="bookmark-count" aria-live="polite" hidden></span>
+        </div>
+        <div id="bookmark-empty" class="bookmark-empty" hidden>添加常用网址后可一键打开。</div>
+        <ul id="bookmark-list" class="bookmark-list" aria-label="已保存的网页"></ul>
+
+        <form id="bookmark-form" class="bookmark-form" novalidate>
+          <h3>添加常用网页</h3>
+          <label class="field">
+            <span>常用网址</span>
+            <input id="bookmark-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://" aria-describedby="bookmark-error">
+          </label>
+          <label class="field bookmark-name-field">
+            <span>名称 <small>可选</small></span>
+            <input id="bookmark-name" type="text" autocomplete="off" placeholder="例如：服务入口">
+          </label>
+          <p class="notice" id="bookmark-error" role="alert" hidden></p>
+          <button type="submit" class="button quiet" id="save-bookmark">保存常用网页</button>
+        </form>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-heading">
+    <form id="settings-form" novalidate>
+      <header class="settings-heading">
+        <h2 id="settings-heading">设置</h2>
+        <button type="button" class="button quiet" id="close-settings">关闭</button>
+      </header>
+      <div class="settings-field">
+        <div class="settings-row">
+          <label class="field">
+            <span>配置目录</span>
+            <input id="settings-directory" type="text" autocomplete="off" spellcheck="false" aria-describedby="settings-directory-help settings-error">
+          </label>
+          <button type="button" class="button quiet" id="choose-directory">选目录</button>
+        </div>
+        <p id="settings-directory-help">搜索目录中的 .ovpn、.yaml 和 .yml 文件。</p>
+      </div>
+      <div class="settings-field">
+        <div class="settings-row">
+          <label class="field">
+            <span>Mihomo 程序 <small>可选</small></span>
+            <input id="settings-mihomo" type="text" autocomplete="off" spellcheck="false" placeholder="自动查找" aria-describedby="settings-mihomo-help settings-error">
+          </label>
+          <button type="button" class="button quiet" id="choose-mihomo">选程序</button>
+        </div>
+        <p id="settings-mihomo-help">用 YAML 配置时运行 Mihomo。留空时自动查找。</p>
+      </div>
+      <p class="notice" id="settings-error" role="alert" hidden></p>
+      <div class="settings-footer">
+        <button type="submit" class="button primary" id="save-settings">保存设置</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
