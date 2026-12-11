@@ -18,6 +18,7 @@ const ui = {
   temporaryUrl: document.getElementById("temporary-url"),
   connectionError: document.getElementById("connection-error"),
   connect: document.getElementById("connect"),
+  openNewWindow: document.getElementById("open-new-window"),
   disconnect: document.getElementById("disconnect"),
   bookmarkForm: document.getElementById("bookmark-form"),
   bookmarkUrl: document.getElementById("bookmark-url"),
@@ -90,10 +91,13 @@ function showConnection() {
   const pending = pendingConnection && state.phase === "idle";
   const phase = pending || pendingDisconnect ? "connecting" : state.phase;
   const label = pendingDisconnect ? "正在断开" : (phaseText[phase] || phaseText.error);
+  const connectedDetail = state.message && state.message !== "VPN 已连接"
+    ? state.message
+    : "专用浏览器通过本地回环代理访问网页。";
   const detail = pendingDisconnect
     ? "正在关闭本次专用浏览器和代理"
     : phase === "ready"
-      ? "专用浏览器通过本地回环代理访问网页。"
+      ? connectedDetail
       : state.message || (pending ? "正在启动独立 VPN" : phase === "idle" ? "连接后打开专用浏览器。" : "正在读取连接状态");
   ui.status.dataset.phase = phase;
   setText(ui.statusLabel, label);
@@ -109,6 +113,7 @@ function updateControls() {
   ui.profileRefresh.disabled = !editingProfile;
   ui.profileDirectoryEdit.disabled = !invoke;
   ui.connect.disabled = blocked;
+  ui.openNewWindow.disabled = blocked;
   ui.disconnect.disabled = !invoke || pendingDisconnect || !["ready", "connecting"].includes(state.phase);
   ui.bookmarkSave.disabled = !invoke || pendingBookmark;
   ui.settingsOpen.disabled = !invoke;
@@ -116,7 +121,7 @@ function updateControls() {
   ui.settingsChooseDirectory.disabled = pendingSettings;
   ui.settingsChooseMihomo.disabled = pendingSettings;
   ui.connectionForm.setAttribute("aria-busy", String(pendingConnection || pendingDisconnect || state.phase === "connecting"));
-  setText(ui.connect, state.phase === "ready" ? "打开网页" : "连接并打开");
+  setText(ui.connect, state.phase === "ready" ? "打开标签页" : "连接并打开");
   for (const button of ui.bookmarkList.querySelectorAll(".bookmark-open")) button.disabled = blocked;
   for (const button of ui.bookmarkList.querySelectorAll(".bookmark-remove")) button.disabled = !invoke || pendingBookmark;
 }
@@ -243,7 +248,7 @@ async function refreshAfterAction() {
   await refresh(true);
 }
 
-async function navigate(value, notice) {
+async function navigate(value, notice, newWindow = false) {
   if (!invoke || pendingConnection || pendingDisconnect || state.phase === "connecting") return;
   showNotice(notice);
   let url;
@@ -262,8 +267,8 @@ async function navigate(value, notice) {
   render();
   schedulePoll();
   try {
-    if (ready) await invoke("open_url", { url });
-    else await invoke("connect", { profile: selectedPath || null, url });
+    if (ready) await invoke("open_url", { url, newWindow });
+    else await invoke("connect", { profile: selectedPath || null, url, newWindow });
   } catch (error) {
     if (!pendingDisconnect) showNotice(notice, errorText(error));
   } finally {
@@ -323,6 +328,9 @@ ui.temporaryUrl.addEventListener("input", () => {
 ui.connectionForm.addEventListener("submit", event => {
   event.preventDefault();
   navigate(ui.temporaryUrl.value, ui.connectionError);
+});
+ui.openNewWindow.addEventListener("click", () => {
+  navigate(ui.temporaryUrl.value, ui.connectionError, true);
 });
 ui.disconnect.addEventListener("click", async () => {
   if (!invoke || pendingDisconnect) return;

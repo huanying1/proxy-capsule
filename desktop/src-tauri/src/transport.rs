@@ -167,12 +167,17 @@ fn verify_socks(port: u16, nonce: Option<&str>) -> std::io::Result<()> {
     Ok(())
 }
 
+pub struct BrowserRequest {
+    pub url: String,
+    pub new_window: bool,
+}
+
 pub fn run_session(
     folder: &Path,
     profile: Option<PathBuf>,
     settings: Settings,
-    initial_url: Option<String>,
-    urls: mpsc::Receiver<String>,
+    initial_url: Option<BrowserRequest>,
+    urls: mpsc::Receiver<BrowserRequest>,
     cancel: &AtomicBool,
     report: impl Fn(&'static str, &str, Option<u16>),
 ) -> Result<(), String> {
@@ -266,10 +271,11 @@ pub fn run_session(
     }
 
     let mut browser = None;
-    if let Some(url) = initial_url {
-        browser = Some(Browser::start(folder, port, &url)?);
+    if let Some(request) = initial_url {
+        open_browser(&mut browser, folder, port, &request, &report);
+    } else {
+        report("ready", "VPN 已连接", Some(port));
     }
-    report("ready", "VPN 已连接", Some(port));
     while !cancel.load(Ordering::Acquire) {
         match events.try_recv() {
             Ok(ProxyEvent::Error { code }) => return Err(description(&code).to_owned()),
@@ -281,22 +287,14 @@ pub fn run_session(
         if !matches!(proxy.0.try_wait(), Ok(None)) {
             return Err("VPN 已断开，请重新连接。".to_owned());
         }
-        if browser.as_mut().is_some_and(Browser::has_exited) {
-            return Ok(());
+        if let Some(browser) = browser.as_mut() {
+            if browser.reap_children() {
+                report("ready", "专用浏览器已退出，请重新打开网页。", Some(port));
+            }
         }
         match urls.recv_timeout(POLL) {
-            Ok(url) if !cancel.load(Ordering::Acquire) => {
-                let result = if let Some(browser) = browser.as_mut() {
-                    browser.tab(port, &url)
-                } else {
-                    Browser::start(folder, port, &url).map(|opened| {
-                        browser = Some(opened);
-                    })
-                };
-                match result {
-                    Ok(()) => report("ready", "VPN 已连接", Some(port)),
-                    Err(error) => report("ready", &error, Some(port)),
-                }
+            Ok(request) if !cancel.load(Ordering::Acquire) => {
+                open_browser(&mut browser, folder, port, &request, &report);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             _ => {}
@@ -305,54 +303,115 @@ pub fn run_session(
     Ok(())
 }
 
+fn open_browser(
+    browser: &mut Option<Browser>,
+    folder: &Path,
+    port: u16,
+    request: &BrowserRequest,
+    report: &impl Fn(&'static str, &str, Option<u16>),
+) {
+    let result = match browser {
+        Some(opened) => opened.open(folder, port, request),
+        None => Browser::start(folder, port, &request.url).map(|opened| {
+            *browser = Some(opened);
+        }),
+    };
+    match result {
+        Ok(()) => report("ready", "VPN 已连接", Some(port)),
+        Err(error) => report("ready", &error, Some(port)),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum ProfileUsage {
+    Available,
+    MatchingProxy,
+    Occupied,
+}
+
+fn available_profile(
+    folder: &Path,
+    name: &str,
+    mut usage: impl FnMut(&Path) -> Result<ProfileUsage, String>,
+) -> Result<PathBuf, String> {
+    let mut number = 1;
+    loop {
+        let profile = if number == 1 {
+            folder.join(name)
+        } else {
+            folder.join(format!("{name}-{number}"))
+        };
+        if usage(&profile)? == ProfileUsage::Available {
+            return Ok(profile);
+        }
+        number += 1;
+    }
+}
+
 struct Browser {
     exe: PathBuf,
+    name: &'static str,
     profile: PathBuf,
-    primary: Child,
-    tabs: Vec<Child>,
+    children: Vec<Child>,
 }
 
 impl Browser {
     fn start(folder: &Path, port: u16, url: &str) -> Result<Self, String> {
         let (exe, name) = find_browser()
             .ok_or_else(|| "未找到 Microsoft Edge、Google Chrome 或 Chromium。".to_owned())?;
-        let profile = folder.join(name);
-        if profile_in_use(&profile)? {
-            return Err("专用浏览器仍在打开，请先关闭该窗口。".to_owned());
-        }
-        let primary = spawn_browser(&exe, &profile, port, url, "--new-window")?;
+        let profile = available_profile(folder, name, |path| profile_usage(path, port))?;
+        let primary = spawn_browser(&exe, &profile, port, url, true)?;
         Ok(Self {
             exe,
+            name,
             profile,
-            primary,
-            tabs: Vec::new(),
+            children: vec![primary],
         })
     }
 
-    fn tab(&mut self, port: u16, url: &str) -> Result<(), String> {
-        self.tabs
-            .retain_mut(|process| matches!(process.try_wait(), Ok(None)));
-        self.tabs.push(spawn_browser(
+    fn open(&mut self, folder: &Path, port: u16, request: &BrowserRequest) -> Result<(), String> {
+        self.reap_children();
+        let mut new_window = request.new_window;
+        if self.children.is_empty() {
+            match profile_usage(&self.profile, port)? {
+                ProfileUsage::Available => new_window = true,
+                ProfileUsage::MatchingProxy => {}
+                ProfileUsage::Occupied => {
+                    self.profile =
+                        available_profile(folder, self.name, |path| profile_usage(path, port))?;
+                    new_window = true;
+                }
+            }
+        }
+        self.children.push(spawn_browser(
             &self.exe,
             &self.profile,
             port,
-            url,
-            "--new-tab",
+            &request.url,
+            new_window,
         )?);
         Ok(())
     }
 
-    fn has_exited(&mut self) -> bool {
-        !matches!(self.primary.try_wait(), Ok(None))
+    fn reap_children(&mut self) -> bool {
+        let mut failed = false;
+        self.children.retain_mut(|process| {
+            if let Ok(Some(status)) = process.try_wait() {
+                failed |= !status.success();
+                false
+            } else {
+                true
+            }
+        });
+        failed
     }
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        for child in &mut self.tabs {
-            close_browser(child, Duration::from_millis(500));
+        for child in self.children.iter_mut().rev() {
+            close_browser(child, Duration::from_secs(4));
         }
-        close_browser(&mut self.primary, Duration::from_secs(4));
     }
 }
 
@@ -361,8 +420,14 @@ fn spawn_browser(
     profile: &Path,
     port: u16,
     url: &str,
-    placement: &str,
+    new_window: bool,
 ) -> Result<Child, String> {
+    browser_command(exe, profile, port, url, new_window)
+        .spawn()
+        .map_err(|_| "无法打开专用浏览器。".to_owned())
+}
+
+fn browser_command(exe: &Path, profile: &Path, port: u16, url: &str, new_window: bool) -> Command {
     let mut argument = std::ffi::OsString::from("--user-data-dir=");
     argument.push(profile);
     let mut command = Command::new(exe);
@@ -376,17 +441,18 @@ fn spawn_browser(
             "--disable-background-networking",
             "--disable-background-mode",
             "--no-first-run",
-            placement,
-            url,
-        ])
+        ]);
+    if new_window {
+        command.arg("--new-window");
+    }
+    command
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(target_os = "linux")]
     command.process_group(0);
     command
-        .spawn()
-        .map_err(|_| "无法打开专用浏览器。".to_owned())
 }
 
 #[cfg(windows)]
@@ -434,7 +500,7 @@ fn find_browser() -> Option<(PathBuf, &'static str)> {
 }
 
 #[cfg(windows)]
-fn profile_in_use(profile: &Path) -> Result<bool, String> {
+fn profile_usage(profile: &Path, port: u16) -> Result<ProfileUsage, String> {
     let root = env::var_os("SystemRoot")
         .map(PathBuf::from)
         .ok_or("找不到 Windows 目录。")?;
@@ -443,28 +509,37 @@ fn profile_in_use(profile: &Path) -> Result<bool, String> {
     let script = r#"$ErrorActionPreference='Stop';
 $pattern='(?i)(?:^|\s)"?--user-data-dir="?'+[regex]::Escape($env:CVB_PROFILE)+'(?:["\s]|$)';
 $used=Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -match $pattern };
-if($used){[Console]::Write('yes')}else{[Console]::Write('no')}"#;
+if(-not $used){[Console]::Write('free');return}
+$proxy='(?:^|\s)"?--proxy-server="?socks5://127\.0\.0\.1:'+$env:CVB_PORT+'(?:["\s]|$)';
+$browser=@($used | Where-Object { $_.CommandLine -notmatch '(?:^|\s)"?--type=' });
+if($browser.Count -gt 0 -and -not ($browser | Where-Object { $_.CommandLine -notmatch $proxy })){
+    [Console]::Write('matching')
+}else{[Console]::Write('occupied')}"#;
     let output = command
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("CVB_PROFILE", profile)
+        .env("CVB_PORT", port.to_string())
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .map_err(|_| "无法检查专用浏览器的配置占用。".to_owned())?;
     match (output.status.success(), output.stdout.as_slice()) {
-        (true, b"yes") => Ok(true),
-        (true, b"no") => Ok(false),
+        (true, b"free") => Ok(ProfileUsage::Available),
+        (true, b"matching") => Ok(ProfileUsage::MatchingProxy),
+        (true, b"occupied") => Ok(ProfileUsage::Occupied),
         _ => Err("无法检查专用浏览器的配置占用。".to_owned()),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn profile_in_use(profile: &Path) -> Result<bool, String> {
+fn profile_usage(profile: &Path, port: u16) -> Result<ProfileUsage, String> {
     use std::os::unix::ffi::OsStrExt;
     let mut match_arg = b"--user-data-dir=".to_vec();
     match_arg.extend_from_slice(profile.as_os_str().as_bytes());
+    let proxy_arg = format!("--proxy-server=socks5://127.0.0.1:{port}");
     let processes =
         std::fs::read_dir("/proc").map_err(|_| "无法检查专用浏览器的配置占用。".to_owned())?;
+    let mut usage = ProfileUsage::Available;
     for entry in processes.filter_map(Result::ok) {
         if entry
             .file_name()
@@ -472,16 +547,23 @@ fn profile_in_use(profile: &Path) -> Result<bool, String> {
             .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
         {
             if let Ok(args) = std::fs::read(entry.path().join("cmdline")) {
-                if args
-                    .split(|byte| *byte == 0)
-                    .any(|argument| argument == match_arg)
-                {
-                    return Ok(true);
+                let arguments = args.split(|byte| *byte == 0);
+                if !arguments.clone().any(|arg| arg == match_arg) {
+                    continue;
+                }
+                if arguments.clone().any(|arg| arg.starts_with(b"--type=")) {
+                    if usage == ProfileUsage::Available {
+                        usage = ProfileUsage::Occupied;
+                    }
+                } else if arguments.clone().any(|arg| arg == proxy_arg.as_bytes()) {
+                    usage = ProfileUsage::MatchingProxy;
+                } else {
+                    return Ok(ProfileUsage::Occupied);
                 }
             }
         }
     }
-    Ok(false)
+    Ok(usage)
 }
 
 fn close_browser(child: &mut Child, grace: Duration) {
@@ -540,5 +622,62 @@ fn request_browser_close(pid: u32) {
 fn force_browser_close(pid: u32) {
     unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_the_existing_profile_when_it_is_available() {
+        let folder = Path::new("profiles");
+        let profile = available_profile(folder, "Edge", |_| Ok(ProfileUsage::Available)).unwrap();
+        assert_eq!(profile, folder.join("Edge"));
+    }
+
+    #[test]
+    fn skips_live_profiles_even_if_they_point_to_the_same_port() {
+        let folder = Path::new("profiles");
+        let mut checked = Vec::new();
+        let profile = available_profile(folder, "Edge", |path| {
+            checked.push(path.to_path_buf());
+            Ok(match checked.len() {
+                1 => ProfileUsage::Occupied,
+                2 => ProfileUsage::MatchingProxy,
+                _ => ProfileUsage::Available,
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            checked,
+            [
+                folder.join("Edge"),
+                folder.join("Edge-2"),
+                folder.join("Edge-3")
+            ]
+        );
+        assert_eq!(profile, folder.join("Edge-3"));
+    }
+
+    #[test]
+    fn forwards_tabs_and_windows_with_the_same_profile_and_proxy() {
+        let exe = Path::new("chromium");
+        let profile = Path::new("profiles/Edge-2");
+        let url = "https://example.invalid/";
+        let tab = browser_command(exe, profile, 12345, url, false);
+        let window = browser_command(exe, profile, 12345, url, true);
+        let tab_args: Vec<_> = tab.get_args().collect();
+        let window_args: Vec<_> = window.get_args().collect();
+        let mut profile_argument = std::ffi::OsString::from("--user-data-dir=");
+        profile_argument.push(profile);
+        assert!(tab_args.contains(&profile_argument.as_os_str()));
+        assert!(tab_args.contains(&std::ffi::OsStr::new(
+            "--proxy-server=socks5://127.0.0.1:12345"
+        )));
+        assert!(!tab_args.contains(&std::ffi::OsStr::new("--new-tab")));
+        let mut expected = tab_args;
+        expected.insert(expected.len() - 1, std::ffi::OsStr::new("--new-window"));
+        assert_eq!(window_args, expected);
     }
 }

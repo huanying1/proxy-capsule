@@ -15,6 +15,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 use tauri::{Manager, State, WindowEvent};
+use transport::BrowserRequest;
 
 #[derive(Clone)]
 struct Desktop {
@@ -47,7 +48,7 @@ impl Default for Runtime {
 
 struct Session {
     cancel: Arc<AtomicBool>,
-    browser_urls: mpsc::Sender<String>,
+    browser_requests: mpsc::Sender<BrowserRequest>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -186,15 +187,27 @@ fn set_mihomo_path(state: State<'_, Desktop>, path: String) -> Result<(), String
     config::store_settings(&state.folder, &settings)
 }
 
-fn start_session(state: &Desktop, profile: Option<&str>, url: Option<&str>) -> Result<(), String> {
+fn browser_request(url: &str, new_window: bool) -> Result<BrowserRequest, String> {
+    Ok(BrowserRequest {
+        url: config::normalize_url(url, true)?,
+        new_window,
+    })
+}
+
+fn start_session(
+    state: &Desktop,
+    profile: Option<&str>,
+    url: Option<&str>,
+    new_window: bool,
+) -> Result<(), String> {
     let profile = config::select_profile(profile)?;
     let settings = config::load_settings(&state.folder)?;
     let active_profile = profile
         .as_ref()
         .and_then(|path| path.file_name())
         .map(|name| name.to_string_lossy().into_owned());
-    let initial_url = url
-        .map(|value| config::normalize_url(value, true))
+    let initial_page = url
+        .map(|value| browser_request(value, new_window))
         .transpose()?;
     let mut runtime = lock(&state.runtime);
     if runtime.closing || runtime.session.is_some() {
@@ -202,7 +215,7 @@ fn start_session(state: &Desktop, profile: Option<&str>, url: Option<&str>) -> R
     }
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
-    let (browser_urls, received_urls) = mpsc::channel();
+    let (browser_requests, received_pages) = mpsc::channel();
     let desk = state.clone();
     let worker = thread::Builder::new()
         .name("company-vpn-session".to_owned())
@@ -219,8 +232,8 @@ fn start_session(state: &Desktop, profile: Option<&str>, url: Option<&str>) -> R
                 &desk.folder,
                 profile,
                 settings,
-                initial_url,
-                received_urls,
+                initial_page,
+                received_pages,
                 &worker_cancel,
                 report,
             );
@@ -245,7 +258,7 @@ fn start_session(state: &Desktop, profile: Option<&str>, url: Option<&str>) -> R
     runtime.active_profile = active_profile;
     runtime.session = Some(Session {
         cancel,
-        browser_urls,
+        browser_requests,
         worker: Some(worker),
     });
     Ok(())
@@ -256,13 +269,19 @@ fn connect(
     state: State<'_, Desktop>,
     profile: Option<String>,
     url: Option<String>,
+    new_window: Option<bool>,
 ) -> Result<(), String> {
-    start_session(&state, profile.as_deref(), url.as_deref())
+    start_session(
+        &state,
+        profile.as_deref(),
+        url.as_deref(),
+        new_window.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
-fn open_url(state: State<'_, Desktop>, url: String) -> Result<(), String> {
-    let url = config::normalize_url(&url, true)?;
+fn open_url(state: State<'_, Desktop>, url: String, new_window: Option<bool>) -> Result<(), String> {
+    let request = browser_request(&url, new_window.unwrap_or(false))?;
     let runtime = lock(&state.runtime);
     let session = runtime
         .session
@@ -270,8 +289,8 @@ fn open_url(state: State<'_, Desktop>, url: String) -> Result<(), String> {
         .filter(|session| runtime.phase == "ready" && !session.cancel.load(Ordering::Acquire))
         .ok_or_else(|| "请先连接 VPN，再打开网页。".to_owned())?;
     session
-        .browser_urls
-        .send(url)
+        .browser_requests
+        .send(request)
         .map_err(|_| "VPN 已断开，请重新连接。".to_owned())
 }
 
@@ -382,6 +401,7 @@ fn main() {
                     &startup,
                     launch.profile.as_deref(),
                     Some(launch.url.as_deref().unwrap_or("about:blank")),
+                    false,
                 ) {
                     let mut runtime = lock(&startup.runtime);
                     runtime.phase = "error";
